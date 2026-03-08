@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { exec, ChildProcess, spawn } from 'child_process';
+import { exec, execSync, ChildProcess, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { promisify } from 'util';
@@ -132,20 +132,49 @@ class SpeechTranscription {
       vscode.window.showErrorMessage(
         'Whisper Assistant: Custom recording command must include $AUDIO_FILE placeholder. Example: ffmpeg -f avfoundation -i :1 -ac 1 -ar 16000 -sample_fmt s16 $AUDIO_FILE',
       );
-      return false; // Return false to indicate failure
+      return false;
     }
 
-    // Replace the placeholder with the actual output path (properly quoted)
+    // Replace the placeholder with the actual output path (quoted to handle spaces)
     const command = customCommand.replace(/\$AUDIO_FILE/g, `"${outputPath}"`);
 
     this.outputChannel.appendLine(
       `Whisper Assistant: Executing custom command: ${command}`,
     );
 
-    // Use platform-appropriate shell execution
-    this.recordingProcess = this.spawnWithShell(command);
+    // Parse command into executable and arguments, respecting quoted strings.
+    // This avoids shell interpretation issues (especially on Windows with
+    // paths containing spaces or special characters like parentheses).
+    const args: string[] = [];
+    let current = '';
+    let inQuotes = false;
+    for (let i = 0; i < command.length; i++) {
+      const ch = command[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+      } else if (ch === ' ' && !inQuotes) {
+        if (current.length > 0) {
+          args.push(current);
+          current = '';
+        }
+      } else {
+        current += ch;
+      }
+    }
+    if (current.length > 0) {
+      args.push(current);
+    }
+
+    const executable = args[0];
+    const execArgs = args.slice(1);
+
+    this.outputChannel.appendLine(
+      `Whisper Assistant: Spawning ${executable} with args: ${JSON.stringify(execArgs)}`,
+    );
+
+    this.recordingProcess = spawn(executable, execArgs);
     this.setupProcessHandlers();
-    return true; // Return true to indicate success
+    return true;
   }
 
   private spawnWithShell(command: string): ChildProcess {
@@ -232,29 +261,48 @@ class SpeechTranscription {
       'Whisper Assistant: Stopping recording gracefully',
     );
 
-    // Try graceful shutdown first with SIGINT (Ctrl+C equivalent)
-    this.recordingProcess.kill('SIGINT');
+    const proc = this.recordingProcess;
+
+    // On Windows, SIGINT doesn't work with spawn() (no shell).
+    // Send 'q' to ffmpeg's stdin for a graceful stop instead.
+    if (process.platform === 'win32' && proc.stdin) {
+      try {
+        proc.stdin.write('q');
+        proc.stdin.end();
+      } catch (e) {
+        this.outputChannel.appendLine(
+          `Whisper Assistant: stdin write failed: ${e}`,
+        );
+      }
+    } else {
+      proc.kill('SIGINT');
+    }
 
     // Wait for graceful shutdown
-    const gracefulShutdown = new Promise<void>((resolve) => {
-      const timeout = setTimeout(() => {
-        resolve();
-      }, 2000); // 2 second timeout
-
-      this.recordingProcess!.on('exit', () => {
+    const exited = await new Promise<boolean>((resolve) => {
+      const timeout = setTimeout(() => resolve(false), 1000);
+      proc.on('exit', () => {
         clearTimeout(timeout);
-        resolve();
+        resolve(true);
       });
     });
 
-    await gracefulShutdown;
-
-    // If process is still running, force kill it
-    if (this.recordingProcess && !this.recordingProcess.killed) {
+    // Force kill if still running
+    if (!exited) {
       this.outputChannel.appendLine(
         'Whisper Assistant: Force stopping recording process',
       );
-      this.recordingProcess.kill('SIGKILL');
+      try {
+        if (process.platform === 'win32' && proc.pid) {
+          execSync(`taskkill /F /T /PID ${proc.pid}`, { timeout: 3000 });
+        } else {
+          proc.kill('SIGKILL');
+        }
+      } catch (e) {
+        this.outputChannel.appendLine(
+          `Whisper Assistant: Force kill error: ${e}`,
+        );
+      }
     }
 
     this.recordingProcess = null;
@@ -277,16 +325,16 @@ class SpeechTranscription {
         `Whisper Assistant: Transcribing recording using ${provider} API`,
       );
 
-      const audioFile = fs.createReadStream(
-        path.join(this.tempDir, `${this.fileName}.wav`),
-      );
+      const audioFilePath = path.join(this.tempDir, `${this.fileName}.wav`);
+      const audioFile = fs.createReadStream(audioFilePath);
 
       // Get the configured model or fall back to provider default
       const configuredModel = config.get<string | null>('model');
       const model = configuredModel ?? PROVIDER_MODELS[provider];
+      const language = config.get<string>('language') || 'en';
 
       this.outputChannel.appendLine(
-        `Whisper Assistant: Using model ${model} for ${provider}`,
+        `Whisper Assistant: Using model ${model} for ${provider} (language: ${language})`,
       );
 
       const openai = new OpenAI({
@@ -300,16 +348,22 @@ class SpeechTranscription {
         vscode.window.showErrorMessage(
           'Whisper Assistant: Failed to initialize OpenAI client. Please check your API configuration.',
         );
+        audioFile.destroy();
         return undefined;
       }
 
-      const transcription = await openai.audio.transcriptions.create({
-        file: audioFile,
-        model: model,
-        language: 'en',
-        // eslint-disable-next-line @typescript-eslint/naming-convention
-        response_format: 'verbose_json',
-      });
+      let transcription;
+      try {
+        transcription = await openai.audio.transcriptions.create({
+          file: audioFile,
+          model: model,
+          language: language,
+          // eslint-disable-next-line @typescript-eslint/naming-convention
+          response_format: 'verbose_json',
+        });
+      } finally {
+        audioFile.destroy();
+      }
 
       // Convert response to our Transcription interface
       const result: Transcription = {
@@ -365,21 +419,31 @@ class SpeechTranscription {
     }
   }
 
-  deleteFiles(): void {
-    try {
-      const wavFile = path.join(this.tempDir, `${this.fileName}.wav`);
-      const jsonFile = path.join(this.tempDir, `${this.fileName}.json`);
+  async deleteFiles(): Promise<void> {
+    const wavFile = path.join(this.tempDir, `${this.fileName}.wav`);
+    const jsonFile = path.join(this.tempDir, `${this.fileName}.json`);
 
-      if (fs.existsSync(wavFile)) {
-        fs.unlinkSync(wavFile);
+    for (const file of [wavFile, jsonFile]) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          if (fs.existsSync(file)) {
+            fs.unlinkSync(file);
+          }
+          break;
+        } catch (error: any) {
+          if (error.code === 'EBUSY' && attempt < 4) {
+            this.outputChannel.appendLine(
+              `Whisper Assistant: File busy, retrying delete (${attempt + 1}/5)...`,
+            );
+            await new Promise((r) => setTimeout(r, 500));
+          } else {
+            this.outputChannel.appendLine(
+              `Whisper Assistant: Error deleting file: ${error}`,
+            );
+            break;
+          }
+        }
       }
-      if (fs.existsSync(jsonFile)) {
-        fs.unlinkSync(jsonFile);
-      }
-    } catch (error) {
-      this.outputChannel.appendLine(
-        `Whisper Assistant: Error deleting files: ${error}`,
-      );
     }
   }
 
